@@ -1,0 +1,10 @@
+[Unit]
+Description=Stage bootc image system upgrade
+Documentation=man:bootc-upgrade(8)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/ostree
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/archlinux-auto-upgrade

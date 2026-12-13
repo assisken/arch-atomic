@@ -1,0 +1,194 @@
+# Layer 1 — the minimal headless bootc system: kernel, dracut, the compiled
+# bootc/bootupd deployment machinery, and just enough services to boot and
+# administer the machine over the network. User editions — a desktop, for
+# instance — are layers that build FROM this image; `make layer NAME=x`
+# starts one.
+# Built as a plain OCI image with podman; installed with `bootc install`,
+# upgraded with `bootc upgrade`, rolled back with `bootc rollback`.
+#
+# Built by the Makefile (`make image NAME=base`); by hand, with the staged
+# overlay and mirrorlist.local in place, the build context is the repository
+# root:
+#   podman build -f images/base/Containerfile -t <registry>/arch-atomic:base .
+
+ARG BOOTC_VERSION=v1.17.5
+# The vanilla Arch Linux container image this layer builds FROM. The
+# Makefile passes the configured one (config.toml upstream.image), e.g. a
+# registry mirror; the default works for direct podman builds.
+ARG BASE_IMAGE=docker.io/library/archlinux:base
+
+# bootc is not in the official repositories (AUR only), so compile a pinned
+# upstream release here. Upstream `make install` stages the binary, the
+# systemd units (fetch-apply timer, finalize-staged, ...) and the 51bootc
+# dracut module that mounts the composefs root.
+FROM ${BASE_IMAGE} AS bootc-builder
+COPY mirrorlist.local /etc/pacman.d/mirrorlist
+RUN --mount=type=cache,target=/var/cache/pacman/pkg \
+    pacman -Syu --noconfirm --needed base base-devel git rust go-md2man clang pcre2 ostree
+
+# Each ARG sits directly above the RUN it parameterizes, so bumping one pin
+# rebuilds only that step onward.
+
+# bootc unconditionally links libselinux (SELinux ends up runtime-disabled on
+# Arch, but the symbols are required at build time). The SELinux userspace is
+# not in the Arch repositories, so build it into this throwaway builder stage;
+# the two small shared libraries it leaves behind are vendored into the
+# system image for the bootc binary to load.
+ARG SELINUX_VERSION=v3.12
+RUN git clone --depth 1 --branch "${SELINUX_VERSION}" https://github.com/SELinuxProject/selinux /src/selinux \
+ && make -C /src/selinux/libsepol \
+ && make -C /src/selinux/libsepol install \
+ && make -C /src/selinux/libselinux \
+ && make -C /src/selinux/libselinux install
+
+ARG BOOTC_VERSION
+RUN --mount=type=cache,target=/root/.cargo \
+    --mount=type=cache,target=/target \
+    set -euo pipefail \
+    && git clone --depth 1 --branch "${BOOTC_VERSION}" https://github.com/bootc-dev/bootc /src/bootc \
+    && cd /src/bootc \
+    && CARGO_TARGET_DIR=/target cargo build --release --locked \
+    && CARGO_TARGET_DIR=/target cargo run --release --locked --package xtask -- manpages \
+    && make DESTDIR=/out install
+
+# bootc delegates bootloader installation (systemd-boot included) to bootupd,
+# which is also absent from the official repositories.
+ARG BOOTUPD_VERSION=v0.4.1
+RUN --mount=type=cache,target=/root/.cargo \
+    --mount=type=cache,target=/target \
+    set -euo pipefail \
+    && git clone --depth 1 --branch "${BOOTUPD_VERSION}" https://github.com/coreos/bootupd /src/bootupd \
+    && cd /src/bootupd \
+    && CARGO_TARGET_DIR=/target cargo build --release --locked \
+    && install -Dm 0755 /target/release/bootupd /out/usr/bin/bootupd
+
+FROM ${BASE_IMAGE}
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# The staged overlay (repository overlay + the [base.files] table from
+# config.toml rendered in) is copied before package installation, mirroring
+# the original pacstrap pipeline: package files installed over untracked
+# overlay files become .pacnew instead of clobbering the overlay.
+COPY mirrorlist.local /etc/pacman.d/mirrorlist
+COPY overlay.staged/base/ /
+COPY images/base/packages.txt /tmp/packages.txt
+RUN --mount=type=cache,target=/var/cache/pacman/pkg \
+    mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' /tmp/packages.txt) \
+ && pacman -Syu --noconfirm --needed "${pkgs[@]}" \
+ && rm /tmp/packages.txt
+
+# OS identity and locale, overriding the container defaults. The overlay
+# provides locale.gen and locale.conf; the timezone comes from the build
+# argument (config.toml global.timezone).
+ARG TZ=UTC
+COPY images/base/os-release /tmp/os-release
+RUN install -m 0644 /tmp/os-release /usr/lib/os-release \
+ && rm /tmp/os-release \
+ && ln -sfn ../usr/lib/os-release /etc/os-release \
+ && locale-gen \
+ && ln -sfn /usr/share/zoneinfo/${TZ} /etc/localtime
+
+# The bootc bits come after the big package layer so that builder-stage
+# changes do not re-install all packages. The linux package's install-time
+# dracut hook runs before the 51bootc module exists and fails harmlessly;
+# the layout step below regenerates the initramfs with the module present.
+COPY --from=bootc-builder /out/ /
+# Vendored runtime libraries for the bootc binary (see the builder stage).
+COPY --from=bootc-builder /usr/lib/libselinux.so.1 /usr/lib/libsepol.so.2 /usr/lib/
+
+RUN <<'EOF'
+set -euo pipefail
+
+# Bootable-container layout: the kernel and initramfs live beside their
+# modules in /usr/lib/modules (where bootc looks for them), /boot is the
+# ESP mountpoint at deploy time, and writable state lives in /var, provisioned by
+# tmpfiles.d/archlinux-os.conf.
+kvers=(/usr/lib/modules/*)
+[[ ${#kvers[@]} -eq 1 ]] || { echo "exactly one kernel expected, found: ${kvers[*]}" >&2; exit 1; }
+kver=${kvers[0]##*/}
+install -m 0644 /boot/vmlinuz-linux "/usr/lib/modules/${kver}/vmlinuz"
+dracut --force "/usr/lib/modules/${kver}/initramfs.img" "${kver}"
+
+rm -rf /boot /home /root /usr/local /srv /opt /mnt
+install -d /boot /sysroot /usr/lib/composefs /var
+ln -sT sysroot/ostree /ostree
+ln -sT var/roothome /root
+ln -sT var/srv /srv
+ln -sT var/opt /opt
+ln -sT var/mnt /mnt
+ln -sT var/home /home
+ln -sT ../var/usrlocal /usr/local
+
+# Composefs-native backend: the mere presence of this file selects the
+# composefs storage backend (systemd-boot's only supported path — the ostree
+# backend implements grub only). bootc-root-setup.service, included in the
+# initramfs by the 51bootc dracut module, mounts the sealed composefs root;
+# /etc and /var stay persistent per-machine state.
+cat > /usr/lib/composefs/setup-root-conf.toml <<'CONF'
+[etc]
+mount = "bind"
+CONF
+
+# First boot commits a real machine-id; the image must not ship one. D-Bus
+# follows systemd's, as usual.
+echo uninitialized > /etc/machine-id
+ln -sfn /etc/machine-id /var/lib/dbus/machine-id
+
+# Refresh the loader cache for the vendored libselinux/libsepol.
+ldconfig
+
+# Arch ships newuidmap/newgidmap with file capabilities (not setuid), but
+# package extraction inside container builds does not apply
+# security.capability xattrs — every image built this way ships them capless,
+# which breaks rootless podman on installed systems ("newuidmap: Could not
+# set caps"). Set them explicitly; setcap inside a build RUN does survive
+# the commit, the rechunk tar step, and chunkah itself.
+setcap cap_setuid+ep /usr/sbin/newuidmap
+setcap cap_setgid+ep /usr/sbin/newgidmap
+
+# Keep the Pacman database inside /usr so each deployment describes exactly
+# the packages it contains; a database in /var would drift across
+# deployments. Derived (layered) images run pacman against this database too.
+# Unlike the old pacstrap pipeline the keyring stays in the image, because
+# derived-image builds need to verify package signatures.
+mv /var/lib/pacman /usr/lib/pacman
+sed -i '/^\[options\]/a DBPath      = /usr/lib/pacman' /etc/pacman.conf
+
+# Package-install hooks and dracut leave logs and caches in /run, /tmp and
+# /var that must not ship (dracut even regenerates fontconfig caches, so
+# this cleanup has to run last). The root-level container markers are
+# defense-in-depth only: the real leak is downstream — docker injects
+# /.dockerenv into every container rootfs and `docker export` ships it, so
+# the Makefile rechunk step scrubs it from the exported tree (a booted
+# system carrying it makes bootc refuse all host operations with
+# "Detected container; this command requires a booted host system").
+# /run/.containerenv is bind-mounted by buildah and cannot be removed here.
+rm -rf /usr/lib/pacman/sync /var/cache/pacman/pkg /etc/.pwd.lock
+rm -f /.dockerenv /.containerenv
+find /run -mindepth 1 ! -name .containerenv -delete
+find /tmp -mindepth 1 -delete
+rm -f /var/log/pacman.log
+rm -rf /var/cache/fontconfig /var/cache/ldconfig
+
+systemctl --root=/ enable \
+    NetworkManager.service \
+    sshd.service \
+    systemd-timesyncd.service \
+    firstboot.service \
+    archlinux-upgrade.timer
+
+bootc container lint
+EOF
+
+# Declared here, after every RUN, so that the changing VERSION never
+# invalidates the build cache; only the metadata below records it.
+ARG BOOTC_VERSION
+ARG VERSION=unversioned
+
+# containers.bootc marks the image as bootable for bootc install/upgrade
+# (derived images inherit it through FROM).
+LABEL containers.bootc=1 \
+      org.opencontainers.image.title="arch-atomic-base" \
+      org.opencontainers.image.description="Minimal bootable Arch Linux base image (bootc + composefs)" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.base.bootc.version="${BOOTC_VERSION}"

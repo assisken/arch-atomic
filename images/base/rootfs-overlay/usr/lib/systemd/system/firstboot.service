@@ -1,0 +1,13 @@
+[Unit]
+Description=Generate Arch Linux machine-specific credentials
+ConditionFirstBoot=yes
+After=systemd-machine-id-setup.service
+Before=sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

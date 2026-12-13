@@ -1,0 +1,17 @@
+[Unit]
+Description=Rebuild fontconfig caches for the booted deployment
+# Deployment checkouts carry epoch timestamps, so fontconfig's mtime-based cache
+# validation cannot tell deployments apart: after an upgrade the persistent
+# /var/cache/fontconfig and user caches go stale while still looking fresh,
+# which makes every font under /usr/share/fonts invisible to applications.
+ConditionPathExists=/ostree
+# Only where the layer brought fontconfig at all.
+ConditionPathExists=/usr/bin/fc-cache
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/fc-cache -f
+
+[Install]
+WantedBy=multi-user.target

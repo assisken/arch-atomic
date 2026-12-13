@@ -1,0 +1,26 @@
+# Layer 1 — the minimal headless system: enough to boot via bootc/composefs
+# and administer the machine over the network. Everything user-facing
+# (desktop, applications, editors) belongs to the layers built FROM this
+# image (`make layer NAME=x` starts one).
+base
+linux
+linux-firmware
+intel-ucode
+amd-ucode
+ostree
+composefs
+dracut
+skopeo
+containers-common
+efibootmgr
+which
+networkmanager
+openssh
+sudo
+btrfs-progs
+dosfstools
+procps
+curl
+file
+git
+yq

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily staging of bootc image upgrades
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1800
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,4 @@
+# Networking is managed by NetworkManager. The install-time preset pass
+# otherwise enables systemd-networkd (Arch's 90-systemd.preset enables
+# everything by default), leaving a degraded wait-online next to NM.
+disable systemd-networkd*

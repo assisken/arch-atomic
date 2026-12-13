@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<EOF
+Usage: $0 --sysroot PATH --image REF [OPTIONS]
+
+Install the bootc system image REF onto an existing UEFI system mounted at
+PATH. This script does not partition or format disks; the EFI system
+partition must be mounted at PATH/boot (kernels and loader entries live on
+the ESP in this layout).
+
+Run \`podman login\` first when the registry requires authentication.
+
+Options:
+  --skip-password     Leave the root account locked
+  --help              Show this help
+EOF
+}
+
+die() {
+    echo "install: $*" >&2
+    exit 1
+}
+
+sysroot=
+image=
+skip_password=false
+
+while (( $# > 0 )); do
+    case "$1" in
+        --sysroot|--image)
+            (( $# >= 2 )) || die "$1 requires a value"
+            case "$1" in
+                --sysroot) sysroot=$2 ;;
+                --image) image=$2 ;;
+            esac
+            shift 2
+            ;;
+        --skip-password)
+            skip_password=true
+            shift
+            ;;
+        --help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown argument: $1"
+            ;;
+    esac
+done
+
+[[ -n "$sysroot" && -n "$image" ]] || {
+    usage
+    exit 2
+}
+
+(( EUID == 0 )) || die "must run as root"
+for cmd in podman blkid findmnt; do
+    command -v "$cmd" >/dev/null || die "required command not found: $cmd"
+done
+
+sysroot=$(realpath -e "$sysroot")
+
+[[ "$sysroot" != / ]] || die "refusing to install over the running system"
+findmnt --mountpoint "$sysroot" >/dev/null || die "target root is not mounted: $sysroot"
+findmnt --mountpoint "$sysroot/boot" >/dev/null || \
+    die "EFI system partition is not mounted at $sysroot/boot (the bootc/systemd-boot layout keeps kernels and loader entries on the ESP)"
+[[ -d /sys/firmware/efi ]] || die "the installer must be booted in UEFI mode"
+
+root_source=$(findmnt -n -o SOURCE --target "$sysroot")
+# Btrfs subvolume mounts appear as "device[subvolume]"; split the two so the
+# device UUID can still be resolved and the subvolume can be passed to the
+# kernel via rootflags.
+root_device=${root_source%%[*}
+root_subvol=
+if [[ "$root_source" == *'['*']' ]]; then
+    root_subvol=${root_source#*[}
+    root_subvol=${root_subvol%']'}
+fi
+[[ -b "$root_device" ]] || \
+    die "unsupported root source $root_source; use a plain block device or a btrfs subvolume"
+root_uuid=$(blkid -s UUID -o value "$root_device")
+[[ -n "$root_uuid" ]] || die "could not determine UUID for $root_device"
+
+esp_source=$(findmnt -n -o SOURCE --target "$sysroot/boot")
+esp_uuid=$(blkid -s UUID -o value "$esp_source")
+[[ -n "$esp_uuid" ]] || die "could not determine UUID for the ESP ($esp_source)"
+
+install_kargs=(--karg="root=UUID=$root_uuid" --karg=rw)
+root_fstab="UUID=$root_uuid / btrfs rw"
+if [[ -n "$root_subvol" ]]; then
+    install_kargs+=(--karg="rootflags=subvol=$root_subvol")
+    root_fstab+=",subvol=$root_subvol"
+fi
+root_fstab+=" 0 0"
+esp_fstab="UUID=$esp_uuid /boot vfat rw,defaults 0 2"
+
+# bootc handles the sysroot setup, deployment, loader entries and the
+# systemd-boot installation onto the ESP in one step. The mounted sysroot is
+# the positional target. --skip-finalize: the finalize step remounts the
+# target read-only, which btrfs rejects with EBUSY while the same filesystem
+# is mounted read-write anywhere else — always the case when installing from
+# the live system, or when podman's storage lives on the same btrfs. Skipping
+# it only forgoes fstrim/fsfreeze.
+podman run --rm --privileged --pid=host --pull=always \
+    --volume "$sysroot":/target \
+    --volume /dev:/dev \
+    "$image" \
+    bootc install to-filesystem \
+        --bootloader systemd \
+        --skip-finalize \
+        "${install_kargs[@]}" \
+        /target
+
+# Inject an fstab and the root password into the new deployment through
+# `bootc install mount`, which presents its writable /etc and /var. The
+# mounts live only inside this container, so the mutation happens there too.
+tty=()
+[[ -t 0 ]] && tty=(-it)
+podman run --rm --privileged --pid=host "${tty[@]}" \
+    --volume "$sysroot":/target \
+    --volume /dev:/dev \
+    -e ROOT_FSTAB="$root_fstab" \
+    -e ESP_FSTAB="$esp_fstab" \
+    -e SET_PASSWORD="$skip_password" \
+    --entrypoint /bin/bash \
+    "$image" -euo pipefail -c '
+        bootc install mount --sysroot /target --latest /mnt/installed
+        printf "%s\n" "$ROOT_FSTAB" "$ESP_FSTAB" >> /mnt/installed/etc/fstab
+        if [[ "$SET_PASSWORD" == false ]]; then
+            chroot /mnt/installed passwd root
+        else
+            echo "Warning: the root account remains locked" >&2
+        fi
+        umount -R /mnt/installed
+    '
+
+echo "bootc deployment of $image installed at $sysroot"

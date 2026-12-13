@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stage a bootc image upgrade; the new deployment activates on the next
+# reboot. Runs from archlinux-upgrade.timer.
+set -euo pipefail
+exec /usr/bin/bootc upgrade
