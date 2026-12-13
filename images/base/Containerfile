@@ -63,7 +63,10 @@ RUN --mount=type=cache,target=/root/.cargo \
     && install -Dm 0755 /target/release/bootupd /out/usr/bin/bootupd
 
 FROM ${BASE_IMAGE}
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# No SHELL instruction: not every builder honors it for RUN — older buildah
+# (Ubuntu 24.04's podman among it) ran every RUN through /bin/sh unless the
+# image was written in docker format, and podman's default is oci. Each RUN
+# names the shell it needs instead.
 
 # The staged overlay (repository overlay + the [base.files] table from
 # config.toml rendered in) is copied before package installation, mirroring
@@ -73,9 +76,9 @@ COPY mirrorlist.local /etc/pacman.d/mirrorlist
 COPY overlay.staged/base/ /
 COPY images/base/packages.txt /tmp/packages.txt
 RUN --mount=type=cache,target=/var/cache/pacman/pkg \
-    mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' /tmp/packages.txt) \
+    /bin/bash -euo pipefail -c 'mapfile -t pkgs < <(grep -vE "^[[:space:]]*(#|$)" /tmp/packages.txt) \
  && pacman -Syu --noconfirm --needed "${pkgs[@]}" \
- && rm /tmp/packages.txt
+ && rm /tmp/packages.txt'
 
 # OS identity and locale, overriding the container defaults. The overlay
 # provides locale.gen and locale.conf; the timezone comes from the build
@@ -96,89 +99,12 @@ COPY --from=bootc-builder /out/ /
 # Vendored runtime libraries for the bootc binary (see the builder stage).
 COPY --from=bootc-builder /usr/lib/libselinux.so.1 /usr/lib/libsepol.so.2 /usr/lib/
 
-RUN <<'EOF'
-set -euo pipefail
-
-# Bootable-container layout: the kernel and initramfs live beside their
-# modules in /usr/lib/modules (where bootc looks for them), /boot is the
-# ESP mountpoint at deploy time, and writable state lives in /var, provisioned by
-# tmpfiles.d/archlinux-os.conf.
-kvers=(/usr/lib/modules/*)
-[[ ${#kvers[@]} -eq 1 ]] || { echo "exactly one kernel expected, found: ${kvers[*]}" >&2; exit 1; }
-kver=${kvers[0]##*/}
-install -m 0644 /boot/vmlinuz-linux "/usr/lib/modules/${kver}/vmlinuz"
-dracut --force "/usr/lib/modules/${kver}/initramfs.img" "${kver}"
-
-rm -rf /boot /home /root /usr/local /srv /opt /mnt
-install -d /boot /sysroot /usr/lib/composefs /var
-ln -sT sysroot/ostree /ostree
-ln -sT var/roothome /root
-ln -sT var/srv /srv
-ln -sT var/opt /opt
-ln -sT var/mnt /mnt
-ln -sT var/home /home
-ln -sT ../var/usrlocal /usr/local
-
-# Composefs-native backend: the mere presence of this file selects the
-# composefs storage backend (systemd-boot's only supported path — the ostree
-# backend implements grub only). bootc-root-setup.service, included in the
-# initramfs by the 51bootc dracut module, mounts the sealed composefs root;
-# /etc and /var stay persistent per-machine state.
-cat > /usr/lib/composefs/setup-root-conf.toml <<'CONF'
-[etc]
-mount = "bind"
-CONF
-
-# First boot commits a real machine-id; the image must not ship one. D-Bus
-# follows systemd's, as usual.
-echo uninitialized > /etc/machine-id
-ln -sfn /etc/machine-id /var/lib/dbus/machine-id
-
-# Refresh the loader cache for the vendored libselinux/libsepol.
-ldconfig
-
-# Arch ships newuidmap/newgidmap with file capabilities (not setuid), but
-# package extraction inside container builds does not apply
-# security.capability xattrs — every image built this way ships them capless,
-# which breaks rootless podman on installed systems ("newuidmap: Could not
-# set caps"). Set them explicitly; setcap inside a build RUN does survive
-# the commit, the rechunk tar step, and chunkah itself.
-setcap cap_setuid+ep /usr/sbin/newuidmap
-setcap cap_setgid+ep /usr/sbin/newgidmap
-
-# Keep the Pacman database inside /usr so each deployment describes exactly
-# the packages it contains; a database in /var would drift across
-# deployments. Derived (layered) images run pacman against this database too.
-# Unlike the old pacstrap pipeline the keyring stays in the image, because
-# derived-image builds need to verify package signatures.
-mv /var/lib/pacman /usr/lib/pacman
-sed -i '/^\[options\]/a DBPath      = /usr/lib/pacman' /etc/pacman.conf
-
-# Package-install hooks and dracut leave logs and caches in /run, /tmp and
-# /var that must not ship (dracut even regenerates fontconfig caches, so
-# this cleanup has to run last). The root-level container markers are
-# defense-in-depth only: the real leak is downstream — docker injects
-# /.dockerenv into every container rootfs and `docker export` ships it, so
-# the Makefile rechunk step scrubs it from the exported tree (a booted
-# system carrying it makes bootc refuse all host operations with
-# "Detected container; this command requires a booted host system").
-# /run/.containerenv is bind-mounted by buildah and cannot be removed here.
-rm -rf /usr/lib/pacman/sync /var/cache/pacman/pkg /etc/.pwd.lock
-rm -f /.dockerenv /.containerenv
-find /run -mindepth 1 ! -name .containerenv -delete
-find /tmp -mindepth 1 -delete
-rm -f /var/log/pacman.log
-rm -rf /var/cache/fontconfig /var/cache/ldconfig
-
-systemctl --root=/ enable \
-    NetworkManager.service \
-    sshd.service \
-    systemd-timesyncd.service \
-    firstboot.service \
-    archlinux-upgrade.timer
-
-bootc container lint
-EOF
+# The rest — layout, identity, the pacman database, cleanup, services, lint
+# — is a script rather than a RUN heredoc: not every builder parses heredocs
+# either (Ubuntu 24.04's podman reads the body as instructions). It is
+# copied in under /tmp, which its own cleanup empties.
+COPY images/base/build.sh /tmp/build.sh
+RUN /bin/bash -euo pipefail /tmp/build.sh
 
 # Declared here, after every RUN, so that the changing VERSION never
 # invalidates the build cache; only the metadata below records it.

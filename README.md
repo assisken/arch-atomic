@@ -118,8 +118,9 @@ make layer NAME=desktop
 ```
 
 Drop packages into `packages.txt`, files that belong to the image under
-`rootfs-overlay/`, and build steps into the `Containerfile` — including the
-services the layer adds, where it says so. Then build and try it:
+`rootfs-overlay/`, and build steps into the `Containerfile`. The setup the
+image runs while it is built lives in `build.sh`; enable the services the
+layer adds in it, where it says so. Then build and try it:
 
 ```sh
 make image                 # base first, then the desktop on top of it

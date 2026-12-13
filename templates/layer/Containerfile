@@ -13,7 +13,10 @@
 
 ARG BASE=localhost/@IMAGE@:@PARENT_TAG@
 FROM ${BASE}
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# No SHELL instruction: not every builder honors it for RUN — older buildah
+# (Ubuntu 24.04's podman among it) ran every RUN through /bin/sh unless the
+# image was written in docker format, and podman's default is oci. Each RUN
+# names the shell it needs instead.
 
 # The staged overlay (the repository overlay plus the files of the
 # [@NAME@] table in config.toml rendered in) is copied before package
@@ -29,50 +32,20 @@ COPY images/@NAME@/packages.txt /tmp/packages.txt
 # layer uses with ARG. The multilib repository is enabled first: lib32
 # packages (Steam and the like) cannot be installed without it.
 RUN --mount=type=cache,target=/var/cache/pacman/pkg \
-    if ! grep -q '^\[multilib\]' /etc/pacman.conf; then \
-        printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf; \
+    /bin/bash -euo pipefail -c 'if ! grep -q "^\[multilib\]" /etc/pacman.conf; then \
+        printf "\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n" >> /etc/pacman.conf; \
     fi \
- && mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' /tmp/packages.txt) \
+ && mapfile -t pkgs < <(grep -vE "^[[:space:]]*(#|$)" /tmp/packages.txt) \
  && pacman -Syu --noconfirm --needed "${pkgs[@]}" \
- && rm /tmp/packages.txt
+ && rm /tmp/packages.txt'
 
-RUN <<'EOF'
-set -euo pipefail
-
-# A kernel update landing in this layer: the base image keeps /boot empty and
-# carries the kernel beside its modules, so rebuild that layout for the new
-# version. The 51bootc dracut module and 30-archlinux.conf are inherited
-# from the base, so the regenerated initramfs boots the composefs root.
-if [[ -e /boot/vmlinuz-linux ]]; then
-    kvers=(/usr/lib/modules/*)
-    [[ ${#kvers[@]} -eq 1 ]] || { echo "exactly one kernel expected, found: ${kvers[*]}" >&2; exit 1; }
-    kver=${kvers[0]##*/}
-    install -m 0644 /boot/vmlinuz-linux "/usr/lib/modules/${kver}/vmlinuz"
-    dracut --force "/usr/lib/modules/${kver}/initramfs.img" "${kver}"
-    rm -rf /boot
-    install -d /boot
-fi
-
-# The fontconfig cache service from rootfs-overlay: deployment checkouts
-# carry epoch timestamps, so fontconfig's mtime-based cache validation
-# cannot tell deployments apart — without a rebuild on every boot, fonts
-# that arrived with an upgrade stay invisible. It skips itself where the
-# layer installed no fontconfig. Enable this layer's own services next to
-# it; the parent's are inherited through FROM.
-systemctl --root=/ enable archlinux-fontconfig-cache.service
-# systemctl --root=/ enable foo.service
-
-# Same build-residue cleanup as the base image: the pacman database lives in
-# /usr (DBPath in /etc/pacman.conf, inherited), and package hooks leave
-# caches and logs in /var and /run that must not ship.
-rm -rf /usr/lib/pacman/sync /var/cache/pacman/pkg /etc/.pwd.lock
-rm -rf /var/cache/fontconfig /var/cache/ldconfig
-rm -f /var/log/pacman.log /.dockerenv /.containerenv
-find /run -mindepth 1 ! -name .containerenv -delete
-find /tmp -mindepth 1 -delete
-
-bootc container lint
-EOF
+# The setup run inside the image — a kernel this layer brought in, this
+# layer's services, the cleanup, the lint — is a script rather than a RUN
+# heredoc: not every builder parses heredocs either (Ubuntu 24.04's podman
+# reads the body as instructions). It is copied in under /tmp, which its own
+# cleanup empties. Enable the layer's services in it, where it says so.
+COPY images/@NAME@/build.sh /tmp/build.sh
+RUN /bin/bash -euo pipefail /tmp/build.sh
 
 # Declared here, after every RUN, so that the changing VERSION never
 # invalidates the build cache; only the metadata below records it.

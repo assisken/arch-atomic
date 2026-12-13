@@ -121,8 +121,10 @@ VM_REF ?= $(REF)
 SSH_KEY ?=
 
 PODMAN ?= podman
-# The installer and every executable file in the layers' overlays.
+# The installer, the layers' build scripts (the setup the Containerfiles run
+# inside the image), and every executable file in the layers' overlays.
 SCRIPTS := installer/install \
+	$(wildcard images/*/build.sh) templates/layer/build.sh \
 	$(shell find images -path '*/rootfs-overlay/*' -type f -perm -u+x)
 
 .PHONY: image image-chain image-one editions layers publish layer-check layer mirrorlist stage rechunk rechunk-load push push-base push-ref vm vm-run lint clean
@@ -330,11 +332,12 @@ endif
 
 # Start a new layer NAME: images/NAME copied from templates/layer and
 # rendered — a Containerfile appending to PARENT (the top of the chain,
-# unless given), an empty packages.txt, the layer.toml naming that parent
-# and a rootfs-overlay/ with the fontconfig cache service. From there, drop
-# packages into packages.txt, files that belong to the image under
-# rootfs-overlay/ and build steps into the Containerfile; `make image NAME=x`
-# builds the result. An existing layer is never touched.
+# unless given), an empty packages.txt, the build.sh the Containerfile runs
+# inside the image, the layer.toml naming that parent and a rootfs-overlay/
+# with the fontconfig cache service. From there, drop packages into
+# packages.txt, files that belong to the image under rootfs-overlay/ and
+# build steps into the Containerfile; `make image NAME=x` builds the result.
+# An existing layer is never touched.
 layer:
 	[[ -n "$(PARENT)" ]] || { echo "layer: several layers to build on — pass PARENT=<layer>" >&2; exit 1; }
 	[[ ! -e $(LAYER)/Containerfile && ! -e $(LAYER)/layer.toml ]] || { \
@@ -350,6 +353,7 @@ layer:
 	@echo "$(LAYER): a layer on top of $(PARENT), tagged $(REF)"
 	@echo "  $(LAYER)/packages.txt     packages to add"
 	@echo "  $(LAYER)/Containerfile    build steps and overrides"
+	@echo "  $(LAYER)/build.sh         the setup run inside the image: services, and more"
 	@echo "  $(LAYER)/rootfs-overlay/  files that go into the image"
 	@echo "Then:  make image NAME=$(NAME)"
 
