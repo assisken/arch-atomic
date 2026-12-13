@@ -1,0 +1,186 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rebuild-base:
+        description: Force a rebuild and push of the base image
+        type: boolean
+        default: false
+  schedule:
+    # Weekly image rebuild: Mondays at 04:23 UTC (off-peak minute).
+    - cron: '23 4 * * 1'
+
+# Overlapping runs — a scheduled rebuild during a push, say — would race to
+# publish the same tags. One runs at a time, and of the waiting ones only the
+# newest survives.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# The images are pushed with the workflow's own token: GITHUB_TOKEN needs the
+# packages permission (granted per job below) and nothing else — no secrets,
+# no variables. It can only publish into the repository's namespace, so the
+# images live at ghcr.io/<owner>/<repository>, one tag per layer.
+permissions:
+  contents: read
+
+jobs:
+  # The configuration, the shell scripts, and every layer's recipes expanded
+  # but not run — the only job pull requests get.
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: make lint
+
+  # Decides what this run has to build. The editions — every layer above the
+  # base, a desktop kept in a fork say — build every time; the base only when
+  # its own inputs changed (a weekly refresh would otherwise rechunk an
+  # identical, expensive base for nothing). A manual run can force it with
+  # rebuild-base.
+  changes:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      base: ${{ steps.set.outputs.base }}
+      editions: ${{ steps.set.outputs.editions }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compute what to build
+        id: set
+        env:
+          BEFORE: ${{ github.event.before }}
+          REBUILD_BASE: ${{ github.event.inputs.rebuild-base }}
+        run: |
+          set -euo pipefail
+          # The editions by name, space-separated; empty where only the base exists.
+          editions=$(make -s layers | grep -vx base | tr '\n' ' ' || true)
+          echo "editions=$editions" >> "$GITHUB_OUTPUT"
+          base=false
+          case $GITHUB_EVENT_NAME in
+            workflow_dispatch)
+              if [[ "$REBUILD_BASE" == 'true' ]]; then base=true; fi
+              ;;
+            push)
+              # Everything the push brought, not just its last commit. An
+              # unknown previous state — a fresh history, a force push —
+              # rebuilds to be safe.
+              if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]] \
+                  || ! git fetch --quiet --depth=1 origin "$BEFORE"; then
+                base=true
+              elif grep -qE '^(images/base/|Makefile$|config\.toml\.example$|\.github/)' \
+                  <<< "$(git diff --name-only "$BEFORE" HEAD)"; then
+                base=true
+              fi
+              ;;
+          esac
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+  # The base image (tag :base): the minimal headless layer, the only one this
+  # repository ships. Rebuilt only when the changes job says its inputs moved.
+  base:
+    if: >-
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.lint.result == 'success' &&
+      needs.changes.outputs.base == 'true'
+    needs: [lint, changes]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # Optional full config.toml for this deployment (timezone, mirrors).
+      # Without it the first make invocation seeds the committed example
+      # defaults.
+      BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
+    steps:
+      - name: Free disk space
+        # The runner has about 19 GB free of 72 GB; a full-size edition needs
+        # about 40 GB at the peak of its rechunk (the image, its export, the
+        # chunked archive). The preinstalled SDKs are dead weight here.
+        run: |
+          sudo rm -rf -- /usr/local/lib/android /usr/local/.ghcup /usr/share/dotnet \
+              /usr/share/swift /usr/lib/llvm-* /usr/lib/jvm /opt/hostedtoolcache/CodeQL \
+            || true
+          df -h /
+      - name: Allow unprivileged user namespaces
+        # Ubuntu 24.04 restricts them through AppArmor, which breaks rootless
+        # podman.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: actions/checkout@v7
+      - name: Write build config
+        if: env.BUILD_CONFIG != ''
+        run: printf '%s' "$BUILD_CONFIG" > config.toml
+      - name: Resolve the image reference
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # ghcr.io wants the whole path in lower case.
+          repo=${REPOSITORY,,}
+          echo "REGISTRY=ghcr.io/${repo%/*}" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=${repo#*/}" >> "$GITHUB_ENV"
+      - name: Log in to the Container registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build base image
+        run: make image NAME=base
+      - name: Push base image
+        # A manual run from a branch builds but publishes nothing.
+        if: github.ref == 'refs/heads/main'
+        run: make push-ref NAME=base
+
+  # Every edition on top of the base, parents first, each built on its
+  # parent's image — pulled from the registry, freshly pushed when the base
+  # job just ran, the published one otherwise. Nothing to do in a repository
+  # that ships only the base, so the job is skipped there.
+  editions:
+    if: >-
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.lint.result == 'success' &&
+      needs.changes.result != 'failure' &&
+      needs.base.result != 'failure' &&
+      needs.changes.outputs.editions != ''
+    needs: [lint, changes, base]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # Same optional config.toml as in the base job.
+      BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf -- /usr/local/lib/android /usr/local/.ghcup /usr/share/dotnet \
+              /usr/share/swift /usr/lib/llvm-* /usr/lib/jvm /opt/hostedtoolcache/CodeQL \
+            || true
+          df -h /
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: actions/checkout@v7
+      - name: Write build config
+        if: env.BUILD_CONFIG != ''
+        run: printf '%s' "$BUILD_CONFIG" > config.toml
+      - name: Resolve the image reference
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          repo=${REPOSITORY,,}
+          echo "REGISTRY=ghcr.io/${repo%/*}" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=${repo#*/}" >> "$GITHUB_ENV"
+      - name: Log in to the Container registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build the editions
+        run: make editions
+      - name: Push the editions
+        if: github.ref == 'refs/heads/main'
+        run: make publish
