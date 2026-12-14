@@ -12,7 +12,7 @@ Turns your Arch Linux to atomic distro using [bootc](https://bootc.dev/)
 - [Adding packages](#adding-packages)
 - [Tips](#tips)
 
-### What is it
+## What is it
 
 This repo provides some boilerplate to build an archlinux image from scratch and apply it to your system and turn it into atomic.
 
@@ -30,7 +30,9 @@ What it feels like to use an atomic distro:
 | Ship your system to your devices as you expect            | Difficult to hotfix at running system                                                                   |
 | Still arch                                                | Actually no difference with [Bazzite](https://bazzite.gg/) or else atomic distro since pacman is broken |
 
-### Install
+## Install
+
+⚠️ Still WIP. I wanna make the installation script be less variable at my setup.
 
 ⚠️ This section provides proof of concept script.
 Use at VM, do not just copy-paste at your system unless you know what you're doing.
@@ -40,7 +42,7 @@ You may use different layouts or filesystems — it will works unless you forget
 
 If you already have a partitioned table, skip partitioning and go to `mount` commands.
 
-#### From Archiso
+### From Archiso
 
 ```bash
 ls /sys/firmware/efi  # ensure directory exists
@@ -72,11 +74,11 @@ podman run --rm --privileged --pid=host \
         /target
 ```
 
-#### From Archlinux
+### From Archlinux
 
+WIP
 
-
-### Update and rollback
+## Update and rollback
 
 Leave it to bootc:
 
@@ -89,122 +91,28 @@ sudo bootc rollback          # swap the boot order to the previous one
                              # or just choose second item at bootloading
 ```
 
-### Adding packages
+## Adding packages
 
 Use layers:
 
 ```bash
+make layer NAME=desktop
 ```
 
-### Tips
+## Tips
 
 Some usability tips:
 
 - [Cache packages](https://wiki.archlinux.org/title/Package_proxy_cache) to prevent rate-limiting using public mirrors when testing too much
 - Self host image registry. Use [forgejo](https://forgejo.org/), [harbor](https://goharbor.io/) or something to prevent same rate-limits
 
-## Configuration
+## Testing
 
+Use vm for smoke tests or else:
 
-No desktop ships with the repository: the published image is the minimal,
-headless base, and a desktop is a layer of your own on top of it. `make
-layer NAME=desktop` renders `images/desktop` with the essential code to
-build it — a `Containerfile` that appends to the base and enables the
-multilib repository and the fontconfig cache service, an empty
-`packages.txt`, and the `layer.toml` naming the parent:
-
-```sh
-make layer NAME=desktop
+```bash
+make vm
 ```
-
-Drop packages into `packages.txt`, files that belong to the image under
-`rootfs-overlay/`, and build steps into the `Containerfile`. The setup the
-image runs while it is built lives in `build.sh`; enable the services the
-layer adds in it, where it says so. Then build and try it:
-
-```sh
-make image                 # base first, then the desktop on top of it
-make vm                    # a test disk with the top of the chain
-make push REGISTRY=…       # publish it where you like
-```
-
-A layer is rebuilt as a full synchronized upgrade every time, so it carries
-the newest packages, kernel included, however old the base is.
-
-Building the base compiles bootc, which takes a while. To skip it, put the
-layer straight on the published base instead: `make image NAME=desktop
-REGISTRY=ghcr.io/assisken` pulls `:base` from the registry.
-
-To install a desktop that was only built locally, copy it into the target's
-root podman storage first — `make image` builds into the user's:
-
-```sh
-podman save --format oci-archive localhost/arch-atomic:desktop | sudo podman load
-sudo bootc switch containers-storage:localhost/arch-atomic:desktop
-sudo systemctl reboot
-```
-
-A deployment switched to a local image no longer follows a registry tag. To
-return to the published stream, switch back:
-
-```sh
-sudo bootc switch ghcr.io/assisken/arch-atomic:base
-```
-
-Rebuild the layer (with an updated parent or package list) and re-run
-`bootc switch` to refresh it.
-
-More layers stack the same way: `make layer NAME=laptop` starts one on top
-of the desktop, the top of the chain, and `make image NAME=laptop` builds
-only that layer on its parent's image. Once the chain has several tops, name
-the one to build on with `PARENT=`.
-
-## VM testing
-
-`make vm` writes a bootable raw disk image (default `build-output/`,
-32 GiB sparse, btrfs) via `bootc install to-disk`; boot it in GNOME Boxes
-or qemu. It needs sudo once for the loopback device.
-
-## GitHub Actions
-
-Nothing to configure: the image jobs run the same `make` targets on
-GitHub-hosted `ubuntu-24.04` runners with the stock podman, and push with
-the workflow's own token. That token can only publish into the
-repository's namespace, so the images live at
-`ghcr.io/<owner>/<repository>` and the image name is kept equal to the
-repository name; a fork builds and publishes its own copy the same way.
-
-The base image builds on pushes to `main` that touch its inputs, and on
-manual runs with `rebuild-base` checked; pull requests run lint only.
-Layers above the base — a desktop committed in a fork, say — are rebuilt
-on every push, weekly, and on manual runs, each on its parent's image from
-the registry; in this repository that job has nothing to do and is
-skipped. A container package is private when it is first published: to let
-machines pull without logging in, change its visibility to public once, in
-the package's settings.
-
-One optional repository secret, `BUILD_CONFIG`, holds a full config.toml
-written into the workspace before the build — a timezone, mirrors
-(`mirrorlist.servers`); without it the job builds with the committed
-example defaults. The builds pull the vanilla
-`archlinux` image from Docker Hub anonymously, and that is rate-limited per
-address: if the shared runners hit the limit, point `upstream.image` at a
-mirror. Stable-channel promotion, automatic QEMU boot tests, boot-health
-rollback, and image signing (cosign) remain to be implemented.
-
-## Important constraints
-
-- Do not run `pacman -Syu` on a booted deployment. Change the image
-  manifest, build a new image, test it, and deploy it. (`pacman -Q` is
-  fine — the database lives in `/usr/lib/pacman` inside each deployment.)
-- Keep package sets fully synchronized; Arch does not support partial
-  upgrades.
-- `/var` persists across deployments and is not migrated or rolled back by
-  bootc. Use `tmpfiles.d`, systemd `StateDirectory=`, and explicit
-  migrations.
-- bootc performs a three-way `/etc` merge, but configuration changes still
-  need upgrade testing.
-- Pin package snapshots if reproducible historical builds are required.
 
 ## Credits
 
