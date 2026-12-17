@@ -1,4 +1,0 @@
-# @NAME@ — packages this layer adds on top of @PARENT@, one per line;
-# comments and blank lines are ignored. The layer always rebuilds as a full
-# synchronized upgrade (Arch does not support partial upgrades), so an
-# empty list still brings the newest packages.

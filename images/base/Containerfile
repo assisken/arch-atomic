@@ -1,20 +1,18 @@
-# Layer 1 — the minimal headless bootc system: kernel, dracut, the compiled
+# The minimal headless bootc system: kernel, dracut, the compiled
 # bootc/bootupd deployment machinery, and just enough services to boot and
-# administer the machine over the network. User editions — a desktop, for
-# instance — are layers that build FROM this image; `make layer NAME=x`
-# starts one.
+# administer the machine over the network. Packages go into packages.txt,
+# files that belong to the system under rootfs-overlay/.
 # Built as a plain OCI image with podman; installed with `bootc install`,
 # upgraded with `bootc upgrade`, rolled back with `bootc rollback`.
 #
-# Built by the Makefile (`make image NAME=base`); by hand, with the staged
-# overlay and mirrorlist.local in place, the build context is the repository
-# root:
+# Built by the Makefile (`make image`); by hand, with mirrorlist.local in
+# place, the build context is the repository root:
 #   podman build -f images/base/Containerfile -t <registry>/arch-atomic:base .
 
 ARG BOOTC_VERSION=v1.17.5
-# The vanilla Arch Linux container image this layer builds FROM. The
-# Makefile passes the configured one (config.toml upstream.image), e.g. a
-# registry mirror; the default works for direct podman builds.
+# The vanilla Arch Linux container image the system image builds FROM. The
+# Makefile passes UPSTREAM_IMAGE, e.g. a registry mirror; the default works
+# for direct podman builds.
 ARG BASE_IMAGE=docker.io/library/archlinux:base
 
 # bootc is not in the official repositories (AUR only), so compile a pinned
@@ -68,12 +66,11 @@ FROM ${BASE_IMAGE}
 # image was written in docker format, and podman's default is oci. Each RUN
 # names the shell it needs instead.
 
-# The staged overlay (repository overlay + the [base.files] table from
-# config.toml rendered in) is copied before package installation, mirroring
-# the original pacstrap pipeline: package files installed over untracked
-# overlay files become .pacnew instead of clobbering the overlay.
+# The overlay is copied before package installation: package files installed
+# over untracked overlay files become .pacnew instead of clobbering the
+# overlay.
 COPY mirrorlist.local /etc/pacman.d/mirrorlist
-COPY overlay.staged/base/ /
+COPY images/base/rootfs-overlay/ /
 COPY images/base/packages.txt /tmp/packages.txt
 RUN --mount=type=cache,target=/var/cache/pacman/pkg \
     /bin/bash -euo pipefail -c 'mapfile -t pkgs < <(grep -vE "^[[:space:]]*(#|$)" /tmp/packages.txt) \
@@ -82,7 +79,7 @@ RUN --mount=type=cache,target=/var/cache/pacman/pkg \
 
 # OS identity and locale, overriding the container defaults. The overlay
 # provides locale.gen and locale.conf; the timezone comes from the build
-# argument (config.toml global.timezone).
+# argument (the Makefile's TIMEZONE).
 ARG TZ=UTC
 COPY images/base/os-release /tmp/os-release
 RUN install -m 0644 /tmp/os-release /usr/lib/os-release \
@@ -91,7 +88,7 @@ RUN install -m 0644 /tmp/os-release /usr/lib/os-release \
  && locale-gen \
  && ln -sfn /usr/share/zoneinfo/${TZ} /etc/localtime
 
-# The bootc bits come after the big package layer so that builder-stage
+# The bootc bits come after the big package step so that builder-stage
 # changes do not re-install all packages. The linux package's install-time
 # dracut hook runs before the 51bootc module exists and fails harmlessly;
 # the layout step below regenerates the initramfs with the module present.
@@ -111,8 +108,7 @@ RUN /bin/bash -euo pipefail /tmp/build.sh
 ARG BOOTC_VERSION
 ARG VERSION=unversioned
 
-# containers.bootc marks the image as bootable for bootc install/upgrade
-# (derived images inherit it through FROM).
+# containers.bootc marks the image as bootable for bootc install/upgrade.
 LABEL containers.bootc=1 \
       org.opencontainers.image.title="arch-atomic-base" \
       org.opencontainers.image.description="Minimal bootable Arch Linux base image (bootc + composefs)" \

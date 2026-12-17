@@ -57,20 +57,16 @@ setcap cap_setgid+ep /usr/sbin/newgidmap
 
 # Keep the Pacman database inside /usr so each deployment describes exactly
 # the packages it contains; a database in /var would drift across
-# deployments. Derived (layered) images run pacman against this database too.
-# Unlike the old pacstrap pipeline the keyring stays in the image, because
-# derived-image builds need to verify package signatures.
+# deployments.
 mv /var/lib/pacman /usr/lib/pacman
 sed -i '/^\[options\]/a DBPath      = /usr/lib/pacman' /etc/pacman.conf
 
 # Package-install hooks and dracut leave logs and caches in /run, /tmp and
-# /var that must not ship (dracut even regenerates fontconfig caches, so
-# this cleanup has to run last). The root-level container markers are
-# defense-in-depth only: the real leak is downstream — docker injects
-# /.dockerenv into every container rootfs and `docker export` ships it, so
-# the Makefile rechunk step scrubs it from the exported tree (a booted
-# system carrying it makes bootc refuse all host operations with
-# "Detected container; this command requires a booted host system").
+# /var that must not ship, so this cleanup has to run last. The container
+# markers are defense-in-depth only: this build leaves none behind, but a
+# booted system carrying /.dockerenv makes bootc refuse all host operations
+# ("Detected container; this command requires a booted host system"), and
+# the Makefile rechunk step scrubs them again.
 # /run/.containerenv is bind-mounted by buildah and cannot be removed here.
 # Emptying /tmp also removes this script itself; bash keeps running from
 # the open file.
@@ -79,7 +75,7 @@ rm -f /.dockerenv /.containerenv
 find /run -mindepth 1 ! -name .containerenv -delete
 find /tmp -mindepth 1 -delete
 rm -f /var/log/pacman.log
-rm -rf /var/cache/fontconfig /var/cache/ldconfig
+rm -rf /var/cache/ldconfig
 
 systemctl --root=/ enable \
     NetworkManager.service \

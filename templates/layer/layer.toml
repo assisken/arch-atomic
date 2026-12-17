@@ -1,4 +1,0 @@
-# @NAME@ — a layer of the bootc Arch Linux system built FROM the @PARENT@
-# image. The Makefile reads the parent here and, optionally, a tag (the
-# layer's name by default).
-parent = "@PARENT@"

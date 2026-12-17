@@ -1,7 +1,4 @@
-# Layer 1 — the minimal headless system: enough to boot via bootc/composefs
-# and administer the machine over the network. Everything user-facing
-# (desktop, applications, editors) belongs to the layers built FROM this
-# image (`make layer NAME=x` starts one).
+# New line — new package. Then rebuild and bootc upgrade
 base
 linux
 linux-firmware

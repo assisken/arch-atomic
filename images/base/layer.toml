@@ -1,5 +1,0 @@
-# base — the minimal headless system: kernel, bootc/composefs machinery and
-# the base services. A root layer: no parent, it builds FROM the upstream
-# image, and every other layer descends from it.
-tag = "base"
-parent = ""
