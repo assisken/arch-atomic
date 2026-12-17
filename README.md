@@ -40,6 +40,9 @@ Use at VM, do not just copy-paste at your system unless you know what you're doi
 At this guide I'll use two partitions to simplify guide: EFI and root (ext4) at gpt table.
 You may use different layouts or filesystems — it will works unless you forget to generate fstab.
 
+There's some black magic used to store podman images at disk using ext4.
+To prevent doing such wizzardy I'd rather recoment to use subvolume filesystem, e.g. btrfs.
+
 If you already have a partitioned table, skip partitioning and go to `mount` commands.
 
 ### From Archiso
@@ -52,26 +55,27 @@ ls /sys/firmware/efi  # ensure directory exists
 parted /dev/vda --script mktable gpt                   # let's make a partition table
 parted /dev/vda --script mkpart BOOT fat32 1MiB 2GiB   # boot section with efi files for uefi systems
 parted /dev/vda --script mkpart root ext4  2GiB 100%   # the whole system will be here
+parted /dev/vda --script set 1 esp on
 mkfs.vfat -F32 -n BOOT /dev/vda1
-mkfs.ext4 -L root /dev/vda2
+mkfs.ext4 -O verity -L root /dev/vda2
 mount -L root /mnt
-mkdir /mnt/boot
-mount -L BOOT /mnt/boot
 
 # Podman preparation.
 pacman -Sy podman
-mkdir -p /mnt/var/lib/containers /mnt/var/tmp             # The image size is too high to store at tmpfs,
-mount --bind /mnt/var/lib/containers /var/lib/containers  # so drop it at the disk
-mount --bind /mnt/var/tmp /var/tmp
+mkdir -p /mnt/boot/podman /mnt/boot/podman-tmp     # The image size is too high to store at tmpfs,
+mount --bind /mnt/boot/podman /var/lib/containers  # so drop it at the disk
+mount --bind /mnt/boot/podman-tmp /var/tmp
+mount -L BOOT /mnt/boot  # This black magic stores podman images at ext4 but hides from installator making rootfs clean
 podman pull ghcr.io/assisken/arch-atomic:base
-podman run --rm --privileged --pid=host ghcr.io/assisken/arch-atomic:base \
-    bootc exec-in-host-mount-namespace podman images
+
 podman run --rm --privileged --pid=host \
     --volume /mnt:/target --volume /dev:/dev \
     ghcr.io/assisken/arch-atomic:base \
     bootc install to-filesystem --bootloader systemd --skip-finalize \
         --karg=root=LABEL=root --karg=rw \
         /target
+
+usermod -R "$(ls -d /mnt/state/deploy/*/)" -p "$(openssl passwd -6)" root
 ```
 
 ### From Archlinux
