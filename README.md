@@ -6,8 +6,6 @@ Turns your Arch Linux to atomic distro using [bootc](https://bootc.dev/)
 
 - [What is it](#what-is-it)
 - [Install](#install)
-  - [From Archiso](#from-archiso)
-  - [From Archlinux](#from-archlinux)
 - [Update and rollback](#update-and-rollback)
 - [Adding packages](#adding-packages)
 - [Tips](#tips)
@@ -32,8 +30,6 @@ What it feels like to use an atomic distro:
 
 ## Install
 
-⚠️ Still WIP. I wanna make the installation script be less variable at my setup.
-
 ⚠️ This section provides proof of concept script.
 Use at VM, do not just copy-paste at your system unless you know what you're doing.
 
@@ -45,7 +41,7 @@ To prevent doing such wizzardy I'd rather recoment to use subvolume filesystem, 
 
 If you already have a partitioned table, skip partitioning and go to `mount` commands.
 
-### From Archiso
+Run from Archiso:
 
 ```bash
 ls /sys/firmware/efi  # ensure directory exists
@@ -78,10 +74,6 @@ podman run --rm --privileged --pid=host \
 usermod -R "$(ls -d /mnt/state/deploy/*/)" -p "$(openssl passwd -6)" root
 ```
 
-### From Archlinux
-
-WIP
-
 ## Update and rollback
 
 Leave it to bootc:
@@ -112,7 +104,7 @@ Some usability tips:
 
 ## Testing
 
-Use vm for smoke tests or else:
+Generate image usable at VM for smoke tests or else:
 
 ```bash
 make vm
